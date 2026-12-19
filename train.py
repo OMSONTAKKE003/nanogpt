@@ -54,7 +54,15 @@ def main():
     with open(os.path.join(tcfg.data_dir, "meta.pkl"), "rb") as f:
         meta = pickle.load(f)
     mcfg.vocab_size = meta["vocab_size"]
-    itos = meta["itos"]
+    if meta.get("tokenizer") == "gpt2":
+        import tiktoken
+        enc = tiktoken.get_encoding("gpt2")
+        decode = lambda ids: enc.decode(ids)
+        start_tok = enc.encode("\n")[0]
+    else:
+        itos = meta["itos"]
+        decode = lambda ids: "".join(itos[i] for i in ids)
+        start_tok = 0
     data = {s: np.memmap(os.path.join(tcfg.data_dir, f"{s}.bin"), dtype=np.uint16, mode="r")
             for s in ("train", "val")}
 
@@ -101,11 +109,11 @@ def main():
 
     def sample(n):
         raw_model.eval()
-        idx = torch.zeros((1, 1), dtype=torch.long, device=tcfg.device)  # index 0 = '\n'
+        idx = torch.full((1, 1), start_tok, dtype=torch.long, device=tcfg.device)
         with ctx:
             out = raw_model.generate(idx, n, temperature=0.8, top_k=50)
         raw_model.train()
-        return "".join(itos[i] for i in out[0].tolist())
+        return decode(out[0].tolist())
 
     # ---- train loop ----
     os.makedirs(tcfg.out_dir, exist_ok=True)
@@ -116,8 +124,8 @@ def main():
                          config={**dataclasses.asdict(mcfg), **dataclasses.asdict(tcfg)})
 
     @torch.no_grad()
-    def collect_stats(it):
-        """Extra no-grad forward pass with diagnostics on; returns a wandb log dict."""
+    def collect_stats(it, layer_grads):
+        """Extra no-grad forward pass with diagnostics on; returns a compact wandb log dict."""
         import wandb
         raw_model.eval()
         raw_model.set_capture(True)
@@ -125,25 +133,22 @@ def main():
         with ctx:
             raw_model(xs, xs)
         log = {}
-        want_maps = tcfg.attn_map_interval > 0 and it % tcfg.attn_map_interval == 0
+        ffn_hists, q_hists, k_hists = [], [], []
         for i, layer in enumerate(raw_model.layers):
             a, f = layer.attn.stats, layer.ffn.stats
-            for h in range(mcfg.n_head):
-                log[f"q_norm/L{i}/h{h}"] = a["q_norm"][h].item()
-                log[f"attn_entropy/L{i}/h{h}"] = a["entropy"][h].item()
-                log[f"attn_logit_max/L{i}/h{h}"] = a["logit_max"][h].item()
-            for h in range(mcfg.n_kv_head):
-                log[f"k_norm/L{i}/kv{h}"] = a["k_norm"][h].item()
-            for key in ("mean", "std", "rms", "absmax", "frac_near_zero"):
-                log[f"ffn_act/L{i}/{key}"] = f[key].item()
-            log[f"ffn_act_hist/L{i}"] = wandb.Histogram(f["hist"].numpy())
-            if want_maps:
-                # heads side by side, first 64 positions, scaled to 0-255 for visibility
-                m = a["attn_map"][:, :64, :64]
-                m = m / m.amax(dim=(1, 2), keepdim=True).clamp_min(1e-12)
-                grid = torch.cat([torch.nn.functional.pad(h, (0, 2), value=1.0) for h in m], dim=1)
-                log[f"attn_map/L{i}"] = wandb.Image((grid.numpy() * 255).astype(np.uint8),
-                                                     caption=f"layer {i}: heads 0..{mcfg.n_head - 1}")
+            log[f"q_norm/L{i}"] = a["q_norm"].item()
+            log[f"k_norm/L{i}"] = a["k_norm"].item()
+            log[f"ffn_act_rms/L{i}"] = f["rms"].item()
+            log[f"grad_norm/L{i}"] = layer_grads[i]
+            if "gate_mean" in a:
+                log[f"attn_gate/L{i}"] = a["gate_mean"].item()
+            q_hists.append(a["q_hist"].numpy())
+            k_hists.append(a["k_hist"].numpy())
+            ffn_hists.append(f["hist"].numpy())
+        log["hist/q_norm"] = wandb.Histogram(np.concatenate(q_hists))
+        log["hist/k_norm"] = wandb.Histogram(np.concatenate(k_hists))
+        log["hist/ffn_act"] = wandb.Histogram(np.concatenate(ffn_hists))
+        log["hist/grad_norm"] = wandb.Histogram(np.array(layer_grads))
         raw_model.set_capture(False)
         raw_model.train()
         return log
@@ -185,6 +190,14 @@ def main():
         scaler.unscale_(optimizer)
         grad_norm = torch.nn.utils.clip_grad_norm_(
             model.parameters(), tcfg.grad_clip if tcfg.grad_clip > 0 else float("inf"))
+        want_stats = run is not None and tcfg.stats_interval > 0 and it % tcfg.stats_interval == 0
+        layer_grads = None
+        if want_stats:
+            layer_grads = [
+                sum(p.grad.detach().float().pow(2).sum().item()
+                    for p in layer.parameters() if p.grad is not None) ** 0.5
+                for layer in raw_model.layers
+            ]
         scaler.step(optimizer)
         scaler.update()
         optimizer.zero_grad(set_to_none=True)
@@ -196,9 +209,9 @@ def main():
                   f"{dt * 1000 / (tcfg.log_interval if it else 1):.0f} ms/iter")
             if run:
                 run.log({"loss/train": loss.item() * tcfg.grad_accum_steps, "lr": lr,
-                         "grad_norm": grad_norm.item()}, step=it)
-        if run and tcfg.stats_interval > 0 and it % tcfg.stats_interval == 0:
-            run.log(collect_stats(it), step=it)
+                         "grad_norm/total": grad_norm.item()}, step=it)
+        if want_stats:
+            run.log(collect_stats(it, layer_grads), step=it)
 
     print(f"done. best val loss {best_val:.4f}, checkpoint at {tcfg.out_dir}/ckpt.pt")
     if run:

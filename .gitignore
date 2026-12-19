@@ -22,3 +22,6 @@ wandb/
 # Training logs
 *.log
 .vscode/
+
+# Additional prepared datasets
+data_*/

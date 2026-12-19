@@ -29,11 +29,19 @@ def main():
 
     with open(os.path.join(args.data_dir, "meta.pkl"), "rb") as f:
         meta = pickle.load(f)
-    stoi, itos = meta["stoi"], meta["itos"]
-    idx = torch.tensor([[stoi[c] for c in args.start]], dtype=torch.long, device=args.device)
+    if meta.get("tokenizer") == "gpt2":
+        import tiktoken
+        enc = tiktoken.get_encoding("gpt2")
+        encode = lambda s: enc.encode_ordinary(s)
+        decode = lambda ids: enc.decode(ids)
+    else:
+        stoi, itos = meta["stoi"], meta["itos"]
+        encode = lambda s: [stoi[c] for c in s]
+        decode = lambda ids: "".join(itos[i] for i in ids)
+    idx = torch.tensor([encode(args.start)], dtype=torch.long, device=args.device)
     for _ in range(args.num_samples):
         out = model.generate(idx, args.num_tokens, args.temperature, args.top_k)
-        print("".join(itos[i] for i in out[0].tolist()))
+        print(decode(out[0].tolist()))
         print("-" * 40)
 
 

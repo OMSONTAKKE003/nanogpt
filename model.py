@@ -45,6 +45,7 @@ class Attention(nn.Module):
         self.wq = nn.Linear(cfg.n_embd, cfg.n_head * self.head_dim, bias=False)
         self.wk = nn.Linear(cfg.n_embd, cfg.n_kv_head * self.head_dim, bias=False)
         self.wv = nn.Linear(cfg.n_embd, cfg.n_kv_head * self.head_dim, bias=False)
+        self.wg = nn.Linear(cfg.n_embd, cfg.n_head * self.head_dim, bias=False) if cfg.gated_attn else None
         self.wo = nn.Linear(cfg.n_head * self.head_dim, cfg.n_embd, bias=False)
         self.attn_drop = nn.Dropout(cfg.dropout)
         self.resid_drop = nn.Dropout(cfg.dropout)
@@ -70,22 +71,30 @@ class Attention(nn.Module):
         if self.capture:
             self._capture_logits(att, q, k, rep if self.n_kv_head != self.n_head else 1, T)
         att = F.softmax(att.float(), dim=-1).type_as(q)
-        if self.capture:
-            self._capture_probs(att)
         att = self.attn_drop(att)
         y = att @ v                                                          # (B, H, T, hd)
         y = y.transpose(1, 2).contiguous().view(B, T, -1)
+        if self.wg is not None:
+            g = torch.sigmoid(self.wg(x))
+            if self.capture:
+                with torch.no_grad():
+                    gf = g.detach().float()
+                    self.stats["gate_mean"] = gf.mean()
+                    self.stats["gate_std"] = gf.std()
+                    self.stats["gate_frac_low"] = (gf < 0.1).float().mean()
+            y = y * g
         return self.resid_drop(self.wo(y))
 
     @torch.no_grad()
     def _capture_logits(self, att, q, k, rep, T):
-        # per-head L2 norms of q and k vectors, averaged over batch and positions
-        self.stats["q_norm"] = q.float().norm(dim=-1).mean(dim=(0, 2))           # (n_head,)
-        k_kv = k[:, ::rep] if rep > 1 else k                                       # undo repeat -> kv heads
-        self.stats["k_norm"] = k_kv.float().norm(dim=-1).mean(dim=(0, 2))        # (n_kv_head,)
-        # largest pre-softmax logit per head (watch for attention-logit blowup)
-        valid = self.causal_mask[:, :, :T, :T]
-        self.stats["logit_max"] = att.float().masked_fill(~valid, float("-inf")).amax(dim=(0, 2, 3))
+        # L2 norms of q and k vectors (mean scalar + subsampled values for histogram)
+        qn = q.float().norm(dim=-1)
+        k_kv = k[:, ::rep] if rep > 1 else k
+        kn = k_kv.float().norm(dim=-1)
+        self.stats["q_norm"] = qn.mean()
+        self.stats["k_norm"] = kn.mean()
+        self.stats["q_hist"] = qn.flatten()[::max(1, qn.numel() // 10_000)].cpu()
+        self.stats["k_hist"] = kn.flatten()[::max(1, kn.numel() // 10_000)].cpu()
 
     @torch.no_grad()
     def _capture_probs(self, p):
@@ -114,10 +123,8 @@ class SwiGLU(nn.Module):
             with torch.no_grad():
                 hf = h.detach().float()
                 self.stats = {
-                    "mean": hf.mean(), "std": hf.std(), "rms": hf.pow(2).mean().sqrt(),
-                    "absmax": hf.abs().max(),
-                    "frac_near_zero": (hf.abs() < 1e-2).float().mean(),
-                    "hist": hf.flatten()[::max(1, hf.numel() // 100_000)].cpu(),  # subsample
+                    "rms": hf.pow(2).mean().sqrt(),
+                    "hist": hf.flatten()[::max(1, hf.numel() // 10_000)].cpu(),
                 }
         return self.drop(self.w2(h))
 
