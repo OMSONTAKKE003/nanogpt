@@ -1,0 +1,24 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+data/*.bin
+data/input.txt
+data/meta.pkl
+out*/
+
+# Weights & Biases run logs
+wandb/
+
+
+
+
+# Training logs
+*.log
+.vscode/
